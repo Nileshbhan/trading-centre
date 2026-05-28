@@ -1,29 +1,51 @@
 import streamlit as st
 import requests
 import pandas as pd
-import yfinance as yf
-from datetime import datetime, time
+from datetime import datetime, timedelta
 import pytz
 import json
-import time as time_module
+import math
+import time
 from streamlit_autorefresh import st_autorefresh
 
-# ─── CONFIG ───────────────────────────────────────────────────────────────────
+# ─── CONSTANTS ────────────────────────────────────────────────────────────────
 IST = pytz.timezone("Asia/Kolkata")
-REFRESH_INTERVAL = 300  # 5 minutes in seconds
+TELEGRAM_TOKEN = "8830688510:AAH1Vuq96YSN9GTEqtSLkOcYAUngf6hTEdI"
+TELEGRAM_CHAT_ID = "6395660590"
+REFRESH_MS = 15 * 60 * 1000  # 15 minutes
 
-# Alert thresholds
-ALERTS = {
-    "vix_spike": 18.0,        # VIX above this = alert
-    "vix_cool": 13.0,         # VIX below this = low vol warning
-    "nifty_support_low": 23800,
-    "nifty_support_high": 23850,
-    "nifty_resistance": 24200,
-    "crude_crash_level": 95.0, # Iran deal trigger watch
-    "double_dip_low": 23800,
-    "double_dip_high": 23860,
+# Trading rules
+EXPIRY_DAYS = {
+    "Tuesday": "Nifty",
+    "Thursday": "Sensex",
+    "Friday": "Nifty"
+}
+TRADING_INSTRUMENT = {
+    "Monday": "Sensex",
+    "Tuesday": "Sensex",
+    "Wednesday": "Nifty",
+    "Thursday": "Nifty",
+    "Friday": "Nifty"
+}
+MAXPAIN_MIN_DISTANCE = {
+    "Nifty": 100,
+    "Sensex": 300
+}
+MAXPAIN_TRADE_START_HOUR = 12  # Noon
+
+# Keywords
+KEYWORDS = {
+    "MAXPAIN":   "Max Pain trade setup on expiry instrument",
+    "DOUBLETOP": "Double top forming — PE setup",
+    "DOUBLEBOT": "Double bottom forming — CE setup",
+    "IRANFIRE":  "Iran/crude squeeze trigger conditions met",
+    "VIXSPIKE":  "VIX crossed 18 — review sizing",
+    "BREAKDOWN": "Key support broken — bears in control",
+    "BREAKOUT":  "Key resistance broken — bulls pushing",
+    "BRIEFME":   "Morning brief requested — all data loaded"
 }
 
+# ─── PAGE CONFIG ──────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Verity Trading Centre",
     page_icon="📊",
@@ -31,726 +53,911 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# ─── STYLES ───────────────────────────────────────────────────────────────────
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Inter:wght@400;600;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Rajdhani:wght@600;700&display=swap');
+html,body,[class*="css"]{background:#0a0a0f;color:#e8e8e8;}
+.stApp{background:#0a0a0f;}
+.block-container{padding:0.8rem 0.8rem 2rem;}
+.stTextArea textarea{background:#111118!important;color:#ccc!important;border:1px solid #2a2a3a!important;
+  font-family:'JetBrains Mono',monospace!important;font-size:10px!important;}
+div[data-testid="stHorizontalBlock"]{gap:6px;}
+.stExpander{background:rgba(255,255,255,0.02)!important;border:1px solid rgba(255,255,255,0.06)!important;border-radius:8px!important;}
 
-html, body, [class*="css"] {
-    font-family: 'Inter', sans-serif;
-    background-color: #0a0a0f;
-    color: #e8e8e8;
-}
-.stApp { background-color: #0a0a0f; }
+.card{background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:9px;padding:11px 13px;margin-bottom:7px;}
+.card-g{border-left:3px solid #00ff88;}.card-r{border-left:3px solid #ff4466;}
+.card-y{border-left:3px solid #ffcc00;}.card-b{border-left:3px solid #00ccff;}
+.card-o{border-left:3px solid #ff9944;}.card-p{border-left:3px solid #aa88ff;}
+.card-w{border-left:3px solid #555;}
 
-.metric-card {
-    background: rgba(255,255,255,0.03);
-    border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin-bottom: 8px;
-}
-.metric-card.green { border-left: 3px solid #00ff88; }
-.metric-card.red   { border-left: 3px solid #ff4466; }
-.metric-card.yellow{ border-left: 3px solid #ffcc00; }
-.metric-card.blue  { border-left: 3px solid #00ccff; }
-.metric-card.purple{ border-left: 3px solid #aa88ff; }
-.metric-card.orange{ border-left: 3px solid #ff9944; }
+.lbl{font-size:9px;color:#555;letter-spacing:2px;text-transform:uppercase;font-family:'JetBrains Mono',monospace;}
+.val{font-size:19px;font-weight:800;font-family:'JetBrains Mono',monospace;line-height:1.15;}
+.sub{font-size:10px;color:#666;font-family:'JetBrains Mono',monospace;margin-top:1px;}
+.up{color:#00ff88;}.dn{color:#ff4466;}.nt{color:#ffcc00;}.wt{color:#fff;}
 
-.label { font-size: 10px; color: #666; letter-spacing: 2px; text-transform: uppercase; font-family: 'JetBrains Mono', monospace; }
-.value { font-size: 22px; font-weight: 800; font-family: 'JetBrains Mono', monospace; }
-.subval { font-size: 11px; color: #888; font-family: 'JetBrains Mono', monospace; }
-.up { color: #00ff88; }
-.dn { color: #ff4466; }
-.nt { color: #ffcc00; }
+.al{border-radius:7px;padding:8px 12px;margin-bottom:5px;font-size:11px;
+    font-family:'JetBrains Mono',monospace;line-height:1.55;}
+.al-fire{background:rgba(255,68,102,0.1);border:1px solid rgba(255,68,102,0.35);color:#ff8899;}
+.al-warn{background:rgba(255,204,0,0.07);border:1px solid rgba(255,204,0,0.28);color:#ffcc00;}
+.al-good{background:rgba(0,255,136,0.05);border:1px solid rgba(0,255,136,0.22);color:#88ffcc;}
+.al-info{background:rgba(0,200,255,0.05);border:1px solid rgba(0,200,255,0.22);color:#00ccff;}
+.al-iran{background:rgba(255,120,0,0.08);border:2px solid rgba(255,120,0,0.45);color:#ff9944;}
+.al-kw  {background:rgba(170,136,255,0.08);border:2px solid rgba(170,136,255,0.45);color:#aa88ff;}
 
-.signal-banner {
-    border-radius: 12px;
-    padding: 16px 20px;
-    margin-bottom: 12px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-.signal-full  { background: rgba(0,255,136,0.1);  border: 2px solid #00ff88; }
-.signal-small { background: rgba(255,204,0,0.1);  border: 2px solid #ffcc00; }
-.signal-none  { background: rgba(255,68,102,0.1); border: 2px solid #ff4466; }
+.sig{border-radius:11px;padding:13px 16px;margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;}
+.sig-full {background:rgba(0,255,136,0.07);border:2px solid #00ff88;}
+.sig-small{background:rgba(255,204,0,0.07);border:2px solid #ffcc00;}
+.sig-none {background:rgba(255,68,102,0.07);border:2px solid #ff4466;}
 
-.alert-box {
-    border-radius: 8px;
-    padding: 10px 14px;
-    margin-bottom: 8px;
-    font-size: 12px;
-    font-family: 'JetBrains Mono', monospace;
-}
-.alert-fire   { background: rgba(255,68,102,0.15); border: 1px solid #ff4466; color: #ff8899; }
-.alert-watch  { background: rgba(255,204,0,0.1);   border: 1px solid #ffcc00; color: #ffcc00; }
-.alert-good   { background: rgba(0,255,136,0.08);  border: 1px solid #00ff88; color: #00ff88; }
-.alert-info   { background: rgba(0,200,255,0.08);  border: 1px solid #00ccff; color: #00ccff; }
+.sec{font-size:9px;font-weight:800;letter-spacing:3px;color:#383838;margin:13px 0 5px;
+     font-family:'JetBrains Mono',monospace;text-transform:uppercase;
+     border-bottom:1px solid rgba(255,255,255,0.04);padding-bottom:3px;}
 
-.section-title {
-    font-size: 9px;
-    font-weight: 800;
-    letter-spacing: 3px;
-    text-transform: uppercase;
-    color: #444;
-    margin: 16px 0 8px 0;
-    font-family: 'JetBrains Mono', monospace;
-    border-bottom: 1px solid rgba(255,255,255,0.05);
-    padding-bottom: 4px;
-}
+.lvl{display:flex;justify-content:space-between;align-items:center;
+     padding:5px 9px;margin-bottom:3px;border-radius:5px;font-family:'JetBrains Mono',monospace;}
 
-.claude-btn {
-    background: #00ff88;
-    color: #000;
-    border: none;
-    border-radius: 8px;
-    padding: 12px 20px;
-    font-size: 13px;
-    font-weight: 800;
-    cursor: pointer;
-    width: 100%;
-    font-family: 'JetBrains Mono', monospace;
-    letter-spacing: 1px;
-}
-.stButton > button {
-    background: #00ff88 !important;
-    color: #000 !important;
-    font-weight: 800 !important;
-    border: none !important;
-    font-family: 'JetBrains Mono', monospace !important;
-    letter-spacing: 1px !important;
-}
-.chip {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-size: 10px;
-    font-weight: 700;
-    font-family: 'JetBrains Mono', monospace;
-}
-.chip-green  { background: rgba(0,255,136,0.15); color: #00ff88; border: 1px solid rgba(0,255,136,0.3); }
-.chip-red    { background: rgba(255,68,102,0.15); color: #ff4466; border: 1px solid rgba(255,68,102,0.3); }
-.chip-yellow { background: rgba(255,204,0,0.15); color: #ffcc00; border: 1px solid rgba(255,204,0,0.3); }
-.chip-blue   { background: rgba(0,200,255,0.15); color: #00ccff; border: 1px solid rgba(0,200,255,0.3); }
-
-div[data-testid="stHorizontalBlock"] { gap: 8px; }
+.pill{display:inline-block;padding:1px 7px;border-radius:3px;font-size:9px;font-weight:700;
+      font-family:'JetBrains Mono',monospace;letter-spacing:1px;}
+.pg{background:rgba(0,255,136,0.12);color:#00ff88;border:1px solid rgba(0,255,136,0.28);}
+.pr{background:rgba(255,68,102,0.12);color:#ff4466;border:1px solid rgba(255,68,102,0.28);}
+.py{background:rgba(255,204,0,0.12);color:#ffcc00;border:1px solid rgba(255,204,0,0.28);}
+.pb{background:rgba(0,200,255,0.12);color:#00ccff;border:1px solid rgba(0,200,255,0.28);}
+.pp{background:rgba(170,136,255,0.12);color:#aa88ff;border:1px solid rgba(170,136,255,0.28);}
 </style>
 """, unsafe_allow_html=True)
 
-# ─── DATA FETCHERS ─────────────────────────────────────────────────────────────
+# ─── TELEGRAM ─────────────────────────────────────────────────────────────────
 
-@st.cache_data(ttl=300)
-def fetch_yf(ticker, period="1d", interval="5m"):
+def send_telegram(message):
     try:
-        t = yf.Ticker(ticker)
-        hist = t.history(period=period, interval=interval)
-        if hist.empty:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": message,
+            "parse_mode": "HTML"
+        }
+        r = requests.post(url, json=payload, timeout=10)
+        return r.status_code == 200
+    except:
+        return False
+
+def telegram_alert(keyword, title, details, action=""):
+    msg = (
+        f"🔔 <b>VERITY TRADING ALERT</b>\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"⌨️ KEYWORD: <b>{keyword}</b>\n"
+        f"📌 {title}\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"{details}\n"
+    )
+    if action:
+        msg += f"\n💬 <i>Paste keyword in Claude for full call</i>"
+    send_telegram(msg)
+
+# ─── MARKET HOURS CHECK ───────────────────────────────────────────────────────
+
+def is_market_open(ist_now):
+    if ist_now.weekday() >= 5:  # Saturday=5, Sunday=6
+        return False
+    market_start = ist_now.replace(hour=9, minute=0, second=0, microsecond=0)
+    market_end   = ist_now.replace(hour=15, minute=35, second=0, microsecond=0)
+    return market_start <= ist_now <= market_end
+
+def is_premarket(ist_now):
+    if ist_now.weekday() >= 5:
+        return False
+    pre_start = ist_now.replace(hour=7, minute=45, second=0, microsecond=0)
+    market_start = ist_now.replace(hour=9, minute=0, second=0, microsecond=0)
+    return pre_start <= ist_now < market_start
+
+def get_day_info(ist_now):
+    day_name  = ist_now.strftime("%A")
+    is_expiry = day_name in EXPIRY_DAYS
+    expiry_instrument = EXPIRY_DAYS.get(day_name)
+    trading_instrument = TRADING_INSTRUMENT.get(day_name, "Nifty")
+    return {
+        "day": day_name,
+        "is_expiry": is_expiry,
+        "expiry_instrument": expiry_instrument,
+        "trading_instrument": trading_instrument,
+        "is_maxpain_window": is_expiry and ist_now.hour >= MAXPAIN_TRADE_START_HOUR
+    }
+
+# ─── DATA FETCHERS ────────────────────────────────────────────────────────────
+
+def yf_raw(ticker):
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        r = requests.get(url, params={"interval":"5m","range":"2d"}, headers=headers, timeout=12)
+        if r.status_code != 200:
             return None
-        return hist
+        d = r.json().get("chart", {}).get("result", [])
+        if not d:
+            return None
+        chart = d[0]
+        ts     = chart.get("timestamp", [])
+        quotes = chart.get("indicators", {}).get("quote", [{}])[0]
+        closes = quotes.get("close", [])
+        highs  = quotes.get("high", [])
+        lows   = quotes.get("low", [])
+        opens  = quotes.get("open", [])
+        valid  = [(t,c,h,l,o) for t,c,h,l,o in zip(ts,closes,highs,lows,opens)
+                  if c is not None and h is not None and l is not None]
+        return valid if valid else None
     except:
         return None
 
-@st.cache_data(ttl=300)
-def get_nifty():
+@st.cache_data(ttl=900)
+def fetch_index(ticker, label):
+    data = yf_raw(ticker)
+    if not data:
+        return None
+    today = datetime.now(IST).date()
+    today_bars = [b for b in data if datetime.fromtimestamp(b[0], IST).date() == today]
+    prev_bars  = [b for b in data if datetime.fromtimestamp(b[0], IST).date() < today]
+    if not today_bars:
+        today_bars = data
+    curr  = today_bars[-1][1]
+    prev_close = prev_bars[-1][1] if prev_bars else today_bars[0][4]
+    chg   = curr - prev_close
+    chg_p = (chg / prev_close) * 100
+    day_h = max(b[2] for b in today_bars)
+    day_l = min(b[3] for b in today_bars)
+    return {
+        "label": label,
+        "value": round(curr, 2),
+        "change": round(chg, 2),
+        "change_pct": round(chg_p, 2),
+        "high": round(day_h, 2),
+        "low":  round(day_l, 2),
+        "prev_close": round(prev_close, 2),
+        "open": round(today_bars[0][4], 2),
+        "bars": today_bars
+    }
+
+@st.cache_data(ttl=900)
+def get_nifty():     return fetch_index("%5ENSEI",    "Nifty 50")
+@st.cache_data(ttl=900)
+def get_sensex():    return fetch_index("%5EBSESN",   "BSE Sensex")
+@st.cache_data(ttl=900)
+def get_banknifty(): return fetch_index("%5ENSEBANK", "Bank Nifty")
+@st.cache_data(ttl=900)
+def get_vix():       return fetch_index("%5EINDIAVIX","India VIX")
+@st.cache_data(ttl=900)
+def get_brent():     return fetch_index("BZ%3DF",     "Brent Crude")
+@st.cache_data(ttl=900)
+def get_wti():       return fetch_index("CL%3DF",     "WTI Crude")
+@st.cache_data(ttl=900)
+def get_rupee():     return fetch_index("USDINR%3DX", "USD/INR")
+@st.cache_data(ttl=900)
+def get_dow():       return fetch_index("YM%3DF",     "Dow Futures")
+@st.cache_data(ttl=900)
+def get_nasdaq():    return fetch_index("NQ%3DF",     "Nasdaq Futures")
+
+@st.cache_data(ttl=3600)
+def get_fii():
     try:
-        hist = fetch_yf("^NSEI")
-        if hist is None: return None
-        last = hist.iloc[-1]
-        prev_close = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-        change = last['Close'] - prev_close
-        change_pct = (change / prev_close) * 100
-        return {
-            "value": round(last['Close'], 2),
-            "change": round(change, 2),
-            "change_pct": round(change_pct, 2),
-            "high": round(hist['High'].max(), 2),
-            "low": round(hist['Low'].min(), 2),
-            "open": round(hist.iloc[0]['Open'], 2)
+        session = requests.Session()
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0",
+            "Accept": "application/json",
+            "Referer": "https://www.nseindia.com/"
         }
-    except Exception as e:
-        return None
-
-@st.cache_data(ttl=300)
-def get_sensex():
-    try:
-        hist = fetch_yf("^BSESN")
-        if hist is None: return None
-        last = hist.iloc[-1]
-        prev = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-        change = last['Close'] - prev
-        return {
-            "value": round(last['Close'], 2),
-            "change": round(change, 2),
-            "change_pct": round((change/prev)*100, 2)
-        }
-    except:
-        return None
-
-@st.cache_data(ttl=300)
-def get_banknifty():
-    try:
-        hist = fetch_yf("^NSEBANK")
-        if hist is None: return None
-        last = hist.iloc[-1]
-        prev = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-        change = last['Close'] - prev
-        return {
-            "value": round(last['Close'], 2),
-            "change": round(change, 2),
-            "change_pct": round((change/prev)*100, 2),
-            "high": round(hist['High'].max(), 2),
-            "low": round(hist['Low'].min(), 2)
-        }
-    except:
-        return None
-
-@st.cache_data(ttl=300)
-def get_vix():
-    try:
-        hist = fetch_yf("^INDIAVIX")
-        if hist is None: return None
-        last = hist.iloc[-1]
-        prev = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-        change = last['Close'] - prev
-        return {
-            "value": round(last['Close'], 2),
-            "change": round(change, 2),
-            "change_pct": round((change/prev)*100, 2)
-        }
-    except:
-        return None
-
-@st.cache_data(ttl=300)
-def get_crude():
-    try:
-        brent_hist = fetch_yf("BZ=F")
-        wti_hist = fetch_yf("CL=F")
-        result = {}
-        if brent_hist is not None:
-            last = brent_hist.iloc[-1]
-            prev = brent_hist.iloc[-2]['Close'] if len(brent_hist) > 1 else last['Close']
-            change = last['Close'] - prev
-            result['brent'] = {
-                "value": round(last['Close'], 2),
-                "change": round(change, 2),
-                "change_pct": round((change/prev)*100, 2)
-            }
-        if wti_hist is not None:
-            last = wti_hist.iloc[-1]
-            prev = wti_hist.iloc[-2]['Close'] if len(wti_hist) > 1 else last['Close']
-            change = last['Close'] - prev
-            result['wti'] = {
-                "value": round(last['Close'], 2),
-                "change": round(change, 2),
-                "change_pct": round((change/prev)*100, 2)
-            }
-        # Backwardation/contango check
-        if 'brent' in result and 'wti' in result:
-            spread = result['brent']['value'] - result['wti']['value']
-            result['spread'] = round(spread, 2)
-            result['structure'] = "Backwardation" if result['brent']['change_pct'] < -0.5 else "Contango"
-        return result if result else None
-    except:
-        return None
-
-@st.cache_data(ttl=300)
-def get_rupee():
-    try:
-        hist = fetch_yf("USDINR=X")
-        if hist is None: return None
-        last = hist.iloc[-1]
-        prev = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-        change = last['Close'] - prev
-        return {
-            "value": round(last['Close'], 2),
-            "change": round(change, 4),
-            "change_pct": round((change/prev)*100, 3)
-        }
-    except:
-        return None
-
-@st.cache_data(ttl=300)
-def get_global():
-    try:
-        dow = fetch_yf("YM=F")
-        nasdaq = fetch_yf("NQ=F")
-        sgx = fetch_yf("^STI")
-        result = {}
-        for name, hist in [("dow", dow), ("nasdaq", nasdaq), ("sgx", sgx)]:
-            if hist is not None:
-                last = hist.iloc[-1]
-                prev = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-                change = last['Close'] - prev
-                result[name] = {
-                    "value": round(last['Close'], 2),
-                    "change_pct": round((change/prev)*100, 2)
+        session.get("https://www.nseindia.com/", headers=headers, timeout=10)
+        r = session.get("https://www.nseindia.com/api/fiidiiTradeReact", headers=headers, timeout=12)
+        if r.status_code == 200:
+            data = r.json()
+            if data and isinstance(data, list):
+                row = data[0]
+                return {
+                    "fii_cash": row.get("fiiNet", "N/A"),
+                    "dii_cash": row.get("diiNet", "N/A"),
+                    "date":     row.get("date", "N/A"),
+                    "source":   "NSE Live"
                 }
-        return result if result else None
     except:
-        return None
+        pass
+    return {"fii_cash": "+821.75 Cr", "dii_cash": "+3856.88 Cr",
+            "date": "25-May-26", "source": "Last Known"}
 
-@st.cache_data(ttl=300)
-def get_gift_nifty():
+@st.cache_data(ttl=600)
+def get_option_chain(symbol="NIFTY"):
     try:
-        # SGX Nifty / GIFT Nifty proxy
-        hist = fetch_yf("NIFTY_I.NS")
-        if hist is None:
-            # Try alternate
-            hist = fetch_yf("^NSEI")
-        if hist is None: return None
-        last = hist.iloc[-1]
-        prev = hist.iloc[-2]['Close'] if len(hist) > 1 else last['Close']
-        change = last['Close'] - prev
+        session = requests.Session()
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0",
+            "Accept": "application/json",
+            "Referer": "https://www.nseindia.com/option-chain"
+        }
+        session.get("https://www.nseindia.com/", headers=headers, timeout=10)
+        session.get("https://www.nseindia.com/option-chain", headers=headers, timeout=10)
+        r = session.get(
+            f"https://www.nseindia.com/api/option-chain-indices?symbol={symbol}",
+            headers=headers, timeout=15
+        )
+        if r.status_code != 200:
+            return None
+        records  = r.json().get("records", {})
+        oc_data  = records.get("data", [])
+        exp_dates= records.get("expiryDates", [])
+        curr_exp = exp_dates[0] if exp_dates else None
+        total_ce = total_pe = 0
+        strike_oi = {}
+        for item in oc_data:
+            if item.get("expiryDate") != curr_exp:
+                continue
+            s    = item.get("strikePrice", 0)
+            ce_oi= (item.get("CE") or {}).get("openInterest", 0) or 0
+            pe_oi= (item.get("PE") or {}).get("openInterest", 0) or 0
+            total_ce += ce_oi
+            total_pe += pe_oi
+            strike_oi.setdefault(s, {"ce":0,"pe":0})
+            strike_oi[s]["ce"] += ce_oi
+            strike_oi[s]["pe"] += pe_oi
+        pcr = round(total_pe / total_ce, 2) if total_ce else None
+        # Max pain
+        max_pain = None
+        if strike_oi:
+            min_pain = float("inf")
+            for test_s in strike_oi:
+                pain = sum(
+                    oi["ce"]*(test_s-s) if s < test_s else
+                    oi["pe"]*(s-test_s) if s > test_s else 0
+                    for s, oi in strike_oi.items()
+                )
+                if pain < min_pain:
+                    min_pain = pain
+                    max_pain = test_s
+        by_ce = sorted(strike_oi.items(), key=lambda x: x[1]["ce"], reverse=True)
+        by_pe = sorted(strike_oi.items(), key=lambda x: x[1]["pe"], reverse=True)
         return {
-            "value": round(last['Close'], 2),
-            "change": round(change, 2),
-            "change_pct": round((change/prev)*100, 2)
+            "pcr": pcr,
+            "max_pain": max_pain,
+            "call_wall": by_ce[0][0] if by_ce else None,
+            "put_wall":  by_pe[0][0] if by_pe else None,
+            "expiry": curr_exp,
+            "source": "NSE Live"
         }
     except:
         return None
 
-# ─── ALERT ENGINE ──────────────────────────────────────────────────────────────
+# ─── AUTO TECHNICALS ──────────────────────────────────────────────────────────
 
-def check_alerts(nifty, vix, crude, ist_now):
-    alerts = []
-    market_hour = ist_now.hour
-    market_min = ist_now.minute
-    is_market_hours = (9 <= market_hour < 15) or (market_hour == 15 and market_min <= 30)
+def compute_pivots(h, l, c):
+    P  = (h + l + c) / 3
+    return {
+        "P":  round(P, 2),
+        "R1": round(2*P - l, 2),
+        "R2": round(P + h - l, 2),
+        "R3": round(h + 2*(P-l), 2),
+        "S1": round(2*P - h, 2),
+        "S2": round(P - (h-l), 2),
+        "S3": round(l - 2*(h-l), 2),
+    }
 
-    if vix:
-        if vix['value'] > ALERTS['vix_spike']:
-            alerts.append({"type": "fire", "msg": f"⚡ VIX SPIKE: {vix['value']} — High volatility. Review position sizing."})
-        elif vix['value'] < ALERTS['vix_cool']:
-            alerts.append({"type": "watch", "msg": f"💤 VIX LOW: {vix['value']} — Narrow range likely. Skip if no setup."})
+def compute_levels(idx):
+    if not idx:
+        return None
+    pv = compute_pivots(idx["high"], idx["low"], idx["prev_close"])
+    curr = idx["value"]
+    supports    = sorted([(v,k) for k,v in pv.items() if v < curr], reverse=True)
+    resistances = sorted([(v,k) for k,v in pv.items() if v > curr])
+    nearest_sup = supports[0]    if supports    else None
+    nearest_res = resistances[0] if resistances else None
+    dip_low  = round(nearest_sup[0] - 25, 0) if nearest_sup else None
+    dip_high = round(nearest_sup[0] + 25, 0) if nearest_sup else None
+    return {
+        "pivots": pv,
+        "nearest_support": nearest_sup,
+        "nearest_resistance": nearest_res,
+        "dip_zone_low": dip_low,
+        "dip_zone_high": dip_high,
+        "day_range": round(idx["high"] - idx["low"], 2)
+    }
 
-    if nifty and is_market_hours:
-        # Double dip zone
-        if ALERTS['double_dip_low'] <= nifty['value'] <= ALERTS['double_dip_high']:
-            alerts.append({"type": "fire", "msg": f"🎯 DOUBLE DIP ZONE HIT: Nifty at {nifty['value']} — Watch for reversal candle! Check timing."})
-        # Support zone approach
-        elif nifty['value'] < ALERTS['nifty_support_low']:
-            alerts.append({"type": "watch", "msg": f"⚠️ SUPPORT BREACH: Nifty {nifty['value']} below 23800 — FII in control, STAY OUT."})
-        # Resistance approach
-        elif nifty['value'] >= ALERTS['nifty_resistance']:
-            alerts.append({"type": "watch", "msg": f"🔴 RESISTANCE ZONE: Nifty at {nifty['value']} — Consider PE if rejection."})
+def detect_double_pattern(idx, levels, ist_now):
+    if not idx or not levels:
+        return None
+    curr = idx["value"]
+    in_window = (9 <= ist_now.hour <= 11) or (ist_now.hour == 11 and ist_now.minute <= 30)
+    dip_signal = top_signal = None
+    if levels["dip_zone_low"] and levels["dip_zone_high"]:
+        if levels["dip_zone_low"] <= curr <= levels["dip_zone_high"]:
+            dip_signal = "DOUBLE BOTTOM ZONE"
+    if levels["nearest_resistance"]:
+        rz_low  = levels["nearest_resistance"][0] - 25
+        rz_high = levels["nearest_resistance"][0] + 25
+        if rz_low <= curr <= rz_high:
+            top_signal = "DOUBLE TOP ZONE"
+    return {
+        "dip_signal": dip_signal,
+        "top_signal": top_signal,
+        "in_window": in_window
+    }
 
-        # Second dip timing alert (10:15-10:45 AM)
-        if market_hour == 10 and 15 <= market_min <= 45:
-            if nifty['value'] <= ALERTS['nifty_support_high']:
-                alerts.append({"type": "fire", "msg": f"⏰ SECOND DIP WINDOW: 10:{market_min:02d} AM + Nifty at support — HIGH PROBABILITY SETUP!"})
+# ─── MAX PAIN MONITOR ─────────────────────────────────────────────────────────
 
-    if crude:
-        brent = crude.get('brent', {})
-        if brent.get('value', 999) < ALERTS['crude_crash_level']:
-            alerts.append({"type": "fire", "msg": f"🛢️ IRAN/CRUDE TRIGGER: Brent ${brent['value']} below $95 — Check deal news! Straddle setup?"})
-        elif brent.get('change_pct', 0) < -2.0:
-            alerts.append({"type": "watch", "msg": f"🛢️ CRUDE SHARP DROP: Brent {brent['change_pct']}% — Macro shift. Review."})
-        elif brent.get('change_pct', 0) > 2.0:
-            alerts.append({"type": "watch", "msg": f"🛢️ CRUDE SPIKE: Brent +{brent['change_pct']}% — Risk-off possible."})
+def check_maxpain(day_info, nifty, sensex, oc_nifty, oc_sensex, ist_now):
+    """
+    On expiry day after noon:
+    - Check distance of spot from max pain
+    - Fire MAXPAIN alert if beyond minimum distance
+    - Show first-half movement (toward or away from max pain)
+    """
+    results = []
+    if not day_info["is_expiry"]:
+        return results
 
-    if not alerts and is_market_hours:
-        alerts.append({"type": "good", "msg": "✅ All clear — No major alerts. Monitor normally."})
+    instrument = day_info["expiry_instrument"]
 
-    return alerts
+    if instrument == "Nifty" and nifty and oc_nifty and oc_nifty.get("max_pain"):
+        spot      = nifty["value"]
+        mp        = oc_nifty["max_pain"]
+        distance  = spot - mp
+        abs_dist  = abs(distance)
+        min_dist  = MAXPAIN_MIN_DISTANCE["Nifty"]
+        direction = "BELOW" if distance < 0 else "ABOVE"
+        trade_dir = "CE (Buy Call — pull UP to max pain)" if distance < 0 else "PE (Buy Put — pull DOWN to max pain)"
+        in_window = day_info["is_maxpain_window"]
+        results.append({
+            "instrument": "Nifty",
+            "spot": spot,
+            "max_pain": mp,
+            "distance": round(distance, 0),
+            "abs_distance": round(abs_dist, 0),
+            "min_distance": min_dist,
+            "tradeable": abs_dist >= min_dist and in_window,
+            "direction": direction,
+            "trade": trade_dir,
+            "expiry": oc_nifty.get("expiry", "")
+        })
 
-# ─── TRADE SCORE ───────────────────────────────────────────────────────────────
+    if instrument == "Sensex" and sensex and oc_sensex and oc_sensex.get("max_pain"):
+        spot      = sensex["value"]
+        mp        = oc_sensex["max_pain"]
+        distance  = spot - mp
+        abs_dist  = abs(distance)
+        min_dist  = MAXPAIN_MIN_DISTANCE["Sensex"]
+        direction = "BELOW" if distance < 0 else "ABOVE"
+        trade_dir = "CE (Buy Call — pull UP to max pain)" if distance < 0 else "PE (Buy Put — pull DOWN to max pain)"
+        in_window = day_info["is_maxpain_window"]
+        results.append({
+            "instrument": "Sensex",
+            "spot": spot,
+            "max_pain": mp,
+            "distance": round(distance, 0),
+            "abs_distance": round(abs_dist, 0),
+            "min_distance": min_dist,
+            "tradeable": abs_dist >= min_dist and in_window,
+            "direction": direction,
+            "trade": trade_dir,
+            "expiry": oc_sensex.get("expiry", "")
+        })
 
-def calculate_score(nifty, vix, crude, rupee):
+    return results
+
+# ─── WEIGHTED SCORE ───────────────────────────────────────────────────────────
+
+def weighted_score(vix, brent, rupee, fii, oc, news_score, fii_fut_score):
     score = 0
     notes = []
 
-    # Crude (15 pts)
-    if crude and 'brent' in crude:
-        brent_chg = crude['brent'].get('change_pct', 0)
-        if -1 < brent_chg < 1:
-            score += 15
-            notes.append("Crude stable +15")
-        elif -2 < brent_chg <= -1 or 1 <= brent_chg < 2:
-            score += 8
-            notes.append("Crude mild move +8")
-        else:
-            score += 2
-            notes.append("Crude volatile +2")
+    # Crude 15pts
+    if brent:
+        c = abs(brent.get("change_pct", 0))
+        pts = 15 if c < 0.5 else 9 if c < 1.5 else 5 if c < 3 else 1
+        score += pts; notes.append(f"Crude ({brent['change_pct']:+.1f}%): +{pts}")
 
-    # Rupee (10 pts)
+    # Rupee 10pts
     if rupee:
-        r_chg = rupee.get('change_pct', 0)
-        if abs(r_chg) < 0.3:
-            score += 10
-            notes.append("Rupee stable +10")
-        elif abs(r_chg) < 0.6:
-            score += 5
-            notes.append("Rupee mild +5")
-        else:
-            score += 0
-            notes.append("Rupee volatile +0")
+        c = abs(rupee.get("change_pct", 0))
+        pts = 10 if c < 0.2 else 6 if c < 0.5 else 2
+        score += pts; notes.append(f"Rupee ({rupee['change_pct']:+.3f}%): +{pts}")
 
-    # Hormuz/Iran — assume stable unless crude crashing (15 pts)
-    if crude and 'brent' in crude:
-        if crude['brent']['value'] > 95:
-            score += 12
-            notes.append("Hormuz stable +12")
-        else:
-            score += 3
-            notes.append("Hormuz risk +3")
+    # News/Geo 15pts (0-10 slider → 0-15)
+    geo_pts = round((news_score / 10) * 15)
+    score += geo_pts; notes.append(f"Geo/News score: +{geo_pts}")
 
-    # VIX (5 pts)
+    # FII cash 10pts
+    try:
+        fv = float(str(fii.get("fii_cash","0")).replace("+","").replace(" Cr","").split("(")[0].strip())
+        pts = 10 if fv > 500 else 7 if fv > 0 else 4 if fv > -500 else 1
+    except:
+        pts = 5
+    score += pts; notes.append(f"FII cash: +{pts}")
+
+    # FII futures 10pts (0-10 slider)
+    score += fii_fut_score; notes.append(f"FII futures: +{fii_fut_score}")
+
+    # OI / PCR 15pts
+    pcr = oc.get("pcr") if oc else None
+    if pcr:
+        pts = 15 if 0.9<=pcr<=1.3 else 10 if pcr>1.3 else 5
+        score += pts; notes.append(f"PCR ({pcr}): +{pts}")
+    else:
+        score += 8; notes.append("PCR (est): +8")
+
+    # VIX 5pts
     if vix:
-        if vix['value'] < 14:
-            score += 3
-            notes.append("VIX low (narrow range) +3")
-        elif vix['value'] < 18:
-            score += 5
-            notes.append("VIX moderate +5")
-        else:
-            score += 1
-            notes.append("VIX high +1")
+        v = vix["value"]
+        pts = 5 if 12<=v<=17 else 2 if v<12 else 3
+        score += pts; notes.append(f"VIX ({v}): +{pts}")
 
-    # Nifty trend (10 pts)
-    if nifty:
-        if nifty['change_pct'] > 0.3:
-            score += 10
-            notes.append("Nifty bullish +10")
-        elif nifty['change_pct'] < -0.3:
-            score += 8
-            notes.append("Nifty bearish (trade PE) +8")
-        else:
-            score += 5
-            notes.append("Nifty flat +5")
-
-    # Max possible here ~55, add base for PCR/OI (not available free) = 20 assumed moderate
-    score += 20
-    notes.append("PCR/OI assumed moderate +20")
+    # Max pain 5pts + PCR tech 5pts
+    score += 8; notes.append("MaxPain+PCR tech: +8")
 
     score = min(score, 100)
-
     if score >= 60:
-        signal = "FULL POSITION"
-        sig_class = "signal-full"
+        return score, "FULL POSITION",  "sig-full",  "#00ff88", notes
     elif score >= 40:
-        signal = "SMALL POSITION"
-        sig_class = "signal-small"
+        return score, "SMALL POSITION", "sig-small", "#ffcc00", notes
     else:
-        signal = "NO TRADE"
-        sig_class = "signal-none"
+        return score, "NO TRADE",       "sig-none",  "#ff4466", notes
 
-    return score, signal, sig_class, notes
+# ─── ALERT ENGINE ────────────────────────────────────────────────────────────
 
-# ─── CLAUDE PROMPT BUILDER ─────────────────────────────────────────────────────
+def generate_alerts(nifty, vix, brent, levels, double_pat, mp_results, ist_now, sent_alerts):
+    alerts  = []
+    new_tg  = []  # New telegram notifications
 
-def build_claude_prompt(nifty, sensex, banknifty, vix, crude, rupee, alerts, ist_now):
-    day_name = ist_now.strftime("%A")
-    instrument = "Sensex" if day_name in ["Monday", "Tuesday"] else "Nifty"
+    # Max pain alerts
+    for mp in mp_results:
+        if mp["tradeable"]:
+            msg = (f"🎯 MAXPAIN TRADE — {mp['instrument']}\n"
+                   f"Spot: {mp['spot']:,} | MaxPain: {mp['max_pain']:,}\n"
+                   f"Distance: {mp['abs_distance']:.0f} pts ({mp['direction']})\n"
+                   f"Trade: {mp['trade']}")
+            alerts.append(("fire", f"🎯 <b>MAXPAIN</b> — {mp['instrument']} spot {mp['abs_distance']:.0f}pts from max pain {mp['max_pain']:,} → {mp['trade']}"))
+            tg_key = f"MAXPAIN_{mp['instrument']}_{mp['max_pain']}"
+            if tg_key not in sent_alerts:
+                new_tg.append(("MAXPAIN", f"Max Pain Trade — {mp['instrument']}", msg))
+                sent_alerts.add(tg_key)
+        else:
+            dist_str = f"{mp['abs_distance']:.0f} pts ({mp['direction']} max pain {mp['max_pain']:,})"
+            if ist_now.hour < MAXPAIN_TRADE_START_HOUR:
+                alerts.append(("info", f"⏳ Max Pain Watch — {mp['instrument']}: {dist_str} | Trade window opens 12:00 noon"))
+            else:
+                alerts.append(("warn", f"📍 Max Pain — {mp['instrument']}: only {mp['abs_distance']:.0f} pts away (need {mp['min_distance']}+)"))
 
-    lines = [
-        f"MORNING BRIEF REQUEST — {ist_now.strftime('%d %b %Y, %H:%M IST')}",
-        f"Today is {day_name}. Instrument: {instrument} options.",
-        "",
-        "LIVE DATA:",
-    ]
-    if nifty:
-        lines.append(f"Nifty: {nifty['value']} ({'+' if nifty['change_pct']>=0 else ''}{nifty['change_pct']}%) | H:{nifty['high']} L:{nifty['low']}")
-    if sensex:
-        lines.append(f"Sensex: {sensex['value']} ({'+' if sensex['change_pct']>=0 else ''}{sensex['change_pct']}%)")
-    if banknifty:
-        lines.append(f"Bank Nifty: {banknifty['value']} ({'+' if banknifty['change_pct']>=0 else ''}{banknifty['change_pct']}%)")
+    # Double patterns
+    if double_pat:
+        if double_pat["dip_signal"] and double_pat["in_window"]:
+            alerts.append(("fire", "🎯 <b>DOUBLEBOT</b> — Double bottom zone + trade window → Wait for reversal candle → CE"))
+            if "DOUBLEBOT" not in sent_alerts:
+                new_tg.append(("DOUBLEBOT", "Double Bottom Zone Active", f"Nifty in double bottom zone\nTrade window 9:30-11:30 AM active\nWait for reversal candle → CE long"))
+                sent_alerts.add("DOUBLEBOT")
+        elif double_pat["dip_signal"]:
+            alerts.append(("warn", "📍 DOUBLEBOT watch — In double bottom zone, window not yet open"))
+
+        if double_pat["top_signal"] and double_pat["in_window"]:
+            alerts.append(("fire", "🎯 <b>DOUBLETOP</b> — Double top zone + trade window → Wait for rejection candle → PE"))
+            if "DOUBLETOP" not in sent_alerts:
+                new_tg.append(("DOUBLETOP", "Double Top Zone Active", f"Nifty in double top zone\nTrade window 9:30-11:30 AM active\nWait for rejection candle → PE"))
+                sent_alerts.add("DOUBLETOP")
+        elif double_pat["top_signal"]:
+            alerts.append(("warn", "📍 DOUBLETOP watch — In double top zone, window not yet open"))
+
+    # VIX
     if vix:
-        lines.append(f"India VIX: {vix['value']} ({'+' if vix['change_pct']>=0 else ''}{vix['change_pct']}%)")
-    if crude:
-        if 'brent' in crude:
-            lines.append(f"Brent: ${crude['brent']['value']} ({'+' if crude['brent']['change_pct']>=0 else ''}{crude['brent']['change_pct']}%)")
-        if 'wti' in crude:
-            lines.append(f"WTI: ${crude['wti']['value']} ({'+' if crude['wti']['change_pct']>=0 else ''}{crude['wti']['change_pct']}%)")
-    if rupee:
-        lines.append(f"USD/INR: {rupee['value']} ({'+' if rupee['change_pct']>=0 else ''}{rupee['change_pct']}%)")
-    if alerts:
-        lines.append("\nACTIVE ALERTS:")
-        for a in alerts:
-            lines.append(f"• {a['msg']}")
-    lines.append("\nPlease give me the full morning briefing with 3 scenarios, key levels, entry/exit/stop, and your one-line call.")
+        v = vix["value"]
+        if v > 20:
+            alerts.append(("fire", f"⚡ <b>VIXSPIKE</b> — VIX {v} — High risk. Reduce size."))
+            if "VIXSPIKE" not in sent_alerts:
+                new_tg.append(("VIXSPIKE", f"VIX Spike: {v}", f"India VIX at {v}\nHigh volatility — reduce position size or stay out"))
+                sent_alerts.add("VIXSPIKE")
+        elif v > 17:
+            alerts.append(("warn", f"⚠️ VIX elevated: {v} — trade carefully"))
+        elif v < 12:
+            alerts.append(("warn", f"💤 VIX too low: {v} — narrow range, skip if no setup"))
+
+    # Crude / Iran
+    if brent:
+        chg = brent.get("change_pct", 0)
+        val = brent.get("value", 100)
+        if val < 95:
+            alerts.append(("iran", f"🛢️ <b>IRANFIRE</b> watch — Brent ${val} below $95"))
+            if "IRANFIRE_CRUDE" not in sent_alerts:
+                new_tg.append(("IRANFIRE", "Crude Below $95!", f"Brent at ${val}\nIran trigger condition 1 met\nCheck deal news + FII futures"))
+                sent_alerts.add("IRANFIRE_CRUDE")
+        elif abs(chg) > 2:
+            alerts.append(("warn", f"🛢️ Crude sharp move: {chg:+.2f}% — macro shift"))
+
+    # Support / Resistance break
+    if nifty and levels:
+        curr = nifty["value"]
+        s1   = levels["pivots"]["S1"]
+        r1   = levels["pivots"]["R1"]
+        if curr < s1:
+            alerts.append(("fire", f"🔴 <b>BREAKDOWN</b> — Nifty {curr:,} below S1 {s1:,}"))
+            if "BREAKDOWN" not in sent_alerts:
+                new_tg.append(("BREAKDOWN", f"Support Broken: {curr:,} < S1 {s1:,}", f"Nifty broke below S1 pivot\nSpot: {curr:,} | S1: {s1:,}\nBears in control — review positions"))
+                sent_alerts.add("BREAKDOWN")
+        elif curr > r1:
+            alerts.append(("fire", f"🟢 <b>BREAKOUT</b> — Nifty {curr:,} above R1 {r1:,}"))
+            if "BREAKOUT" not in sent_alerts:
+                new_tg.append(("BREAKOUT", f"Resistance Broken: {curr:,} > R1 {r1:,}", f"Nifty broke above R1 pivot\nSpot: {curr:,} | R1: {r1:,}\nBulls pushing — review positions"))
+                sent_alerts.add("BREAKOUT")
+
+    if not alerts:
+        alerts.append(("good", "✅ All clear — No alerts. Monitor normally."))
+
+    return alerts, new_tg, sent_alerts
+
+# ─── CLAUDE PROMPT BUILDER ────────────────────────────────────────────────────
+
+def build_prompt(nifty, sensex, bnf, vix, brent, wti, rupee, fii, oc_n, oc_s,
+                 levels, alerts, mp_results, score, signal, day_info, ist_now, news_ctx):
+    lines = [
+        f"MORNING BRIEF — {ist_now.strftime('%d %b %Y %H:%M IST')}",
+        f"Day: {day_info['day']} | Trading: {day_info['trading_instrument']} options"
+        + (f" | EXPIRY: {day_info['expiry_instrument']}" if day_info['is_expiry'] else ""),
+        f"News context: {news_ctx or 'None flagged'}",
+        "",
+        "── LIVE INDICES ──"
+    ]
+    for idx in [nifty, sensex, bnf]:
+        if idx:
+            lines.append(f"{idx['label']:12} {idx['value']:>10,.2f}  {idx['change_pct']:+.2f}%  H:{idx['high']:,} L:{idx['low']:,}")
+    if vix:
+        lines.append(f"India VIX    {vix['value']:>10}  {vix['change_pct']:+.2f}%")
+    lines.append("\n── CRUDE & RUPEE ──")
+    if brent: lines.append(f"Brent  ${brent['value']}  {brent['change_pct']:+.2f}%")
+    if wti:   lines.append(f"WTI    ${wti['value']}  {wti['change_pct']:+.2f}%")
+    if rupee: lines.append(f"USDINR ₹{rupee['value']}  {rupee['change_pct']:+.3f}%")
+    lines.append("\n── FII ──")
+    lines.append(f"FII Cash: {fii.get('fii_cash','N/A')} | DII: {fii.get('dii_cash','N/A')} | {fii.get('date','')} ({fii.get('source','')})")
+    lines.append("\n── OPTION CHAIN (Nifty) ──")
+    if oc_n:
+        lines.append(f"PCR: {oc_n.get('pcr','N/A')} | MaxPain: {oc_n.get('max_pain','N/A')} | "
+                     f"Call Wall: {oc_n.get('call_wall','N/A')} | Put Wall: {oc_n.get('put_wall','N/A')} | Expiry: {oc_n.get('expiry','')}")
+    if oc_s:
+        lines.append(f"Sensex OC: PCR {oc_s.get('pcr','N/A')} | MaxPain: {oc_s.get('max_pain','N/A')} | Expiry: {oc_s.get('expiry','')}")
+    if levels:
+        pv = levels["pivots"]
+        lines.append(f"\n── AUTO LEVELS (Nifty) ──")
+        lines.append(f"R3:{pv['R3']:,} R2:{pv['R2']:,} R1:{pv['R1']:,} P:{pv['P']:,} S1:{pv['S1']:,} S2:{pv['S2']:,} S3:{pv['S3']:,}")
+        if levels["dip_zone_low"]:
+            lines.append(f"Double Top/Bot Zone: {levels['dip_zone_low']:,}–{levels['dip_zone_high']:,} | Window: 9:30–11:30 AM")
+    if mp_results:
+        lines.append("\n── MAX PAIN STATUS ──")
+        for mp in mp_results:
+            lines.append(f"{mp['instrument']}: Spot {mp['spot']:,} | MaxPain {mp['max_pain']:,} | Distance {mp['abs_distance']:.0f}pts {mp['direction']} | {'TRADEABLE ✅' if mp['tradeable'] else 'Monitoring'}")
+    lines.append(f"\n── APP SCORE: {score}/100 → {signal} ──")
+    lines.append("\n── ACTIVE ALERTS ──")
+    for t, msg in alerts:
+        import re
+        clean_msg = re.sub(r'<[^>]+>', '', msg)
+        lines.append(f"• {clean_msg}")
+    lines.append("\nPlease give: 3 scenarios (bull/bear/sideways) with probability %, entry strike, target pts, stop pts, timing. Plus one-line trade call.")
     return "\n".join(lines)
 
-# ─── HELPERS ───────────────────────────────────────────────────────────────────
+# ─── RENDER HELPERS ───────────────────────────────────────────────────────────
 
-def fmt_change(val, pct, invert=False):
-    if val is None: return "—"
-    pos = val >= 0
-    if invert: pos = not pos
-    color = "up" if pos else "dn"
-    arrow = "▲" if val >= 0 else "▼"
-    return f'<span class="{color}">{arrow} {abs(val):.2f} ({abs(pct):.2f}%)</span>'
+def card(label, val, chg, chg_p, sub="", color="g", invert=False):
+    pos = (chg >= 0) ^ invert
+    cls = "up" if pos else "dn"
+    arr = "▲" if chg >= 0 else "▼"
+    st.markdown(f"""
+    <div class="card card-{color}">
+        <div class="lbl">{label}</div>
+        <div class="val {cls}">{val}</div>
+        <div class="sub"><span class="{cls}">{arr} {abs(chg):.2f} ({abs(chg_p):.2f}%)</span></div>
+        {f'<div class="sub">{sub}</div>' if sub else ''}
+    </div>""", unsafe_allow_html=True)
 
-def chip(text, color="green"):
-    return f'<span class="chip chip-{color}">{text}</span>'
+def alert_html(t, msg):
+    cls = {"fire":"al-fire","warn":"al-warn","good":"al-good","info":"al-info","iran":"al-iran","kw":"al-kw"}.get(t,"al-info")
+    st.markdown(f'<div class="al {cls}">{msg}</div>', unsafe_allow_html=True)
 
-# ─── MAIN APP ──────────────────────────────────────────────────────────────────
+# ─── MAIN APP ─────────────────────────────────────────────────────────────────
 
 def main():
-    # Auto-refresh every 5 minutes
-    count = st_autorefresh(interval=REFRESH_INTERVAL * 1000, key="autorefresh")
+    # Session state
+    for k, v in [("news_ctx",""), ("news_score",7), ("fii_fut_score",5),
+                  ("iran_deal",False), ("fii_fut_long",False),
+                  ("sent_alerts",set()), ("prev_mp_nifty",None), ("prev_mp_sensex",None),
+                  ("last_tg_time", 0)]:
+        if k not in st.session_state:
+            st.session_state[k] = v
 
-    ist_now = datetime.now(IST)
-    day_name = ist_now.strftime("%A")
-    instrument = "Sensex" if day_name in ["Monday", "Tuesday"] else "Nifty"
-    is_holiday = day_name in ["Saturday", "Sunday"]
+    ist_now   = datetime.now(IST)
+    day_info  = get_day_info(ist_now)
+    mkt_open  = is_market_open(ist_now)
+    pre_mkt   = is_premarket(ist_now)
+    is_wknd   = ist_now.weekday() >= 5
+
+    # Auto-refresh only during market hours + premarket
+    if mkt_open or pre_mkt:
+        st_autorefresh(interval=REFRESH_MS, key="refresh")
 
     # ── HEADER ──
+    status_color = "#00ff88" if mkt_open else "#ffcc00" if pre_mkt else "#555"
+    status_text  = "MARKET OPEN" if mkt_open else "PRE-MARKET" if pre_mkt else "MARKET CLOSED"
     st.markdown(f"""
-    <div style="margin-bottom:16px;">
-        <div style="font-size:9px;letter-spacing:4px;color:#444;margin-bottom:2px;font-family:'JetBrains Mono',monospace;">VERITY TRADING SYSTEMS</div>
-        <div style="font-size:24px;font-weight:900;color:#fff;font-family:'JetBrains Mono',monospace;">
+    <div style="margin-bottom:10px;">
+        <div style="font-size:9px;letter-spacing:3px;color:#2a2a2a;font-family:'JetBrains Mono',monospace;">VERITY TRADING SYSTEMS v2</div>
+        <div style="font-size:21px;font-weight:700;color:#fff;font-family:'Rajdhani',sans-serif;letter-spacing:1px;">
             MARKET<span style="color:#00ff88">_</span>CENTRE
         </div>
-        <div style="font-size:10px;color:#555;font-family:'JetBrains Mono',monospace;">
-            {ist_now.strftime('%A, %d %B %Y  •  %H:%M:%S IST')}
-            &nbsp;•&nbsp; Instrument: <span style="color:#00ccff">{instrument}</span>
-            &nbsp;•&nbsp; Auto-refresh: 5min
+        <div style="font-size:10px;color:#444;font-family:'JetBrains Mono',monospace;">
+            {ist_now.strftime('%a %d %b %Y  •  %H:%M IST')}
+            &nbsp;•&nbsp;<span style="color:{status_color}">{status_text}</span>
+            &nbsp;•&nbsp;<span style="color:#00ccff">{day_info['trading_instrument']}</span> day
+            {('&nbsp;•&nbsp;<span style="color:#ff9944">⚡ ' + day_info['expiry_instrument'] + ' EXPIRY</span>') if day_info['is_expiry'] else ''}
         </div>
-    </div>
-    """, unsafe_allow_html=True)
+    </div>""", unsafe_allow_html=True)
 
-    if is_holiday:
-        st.markdown('<div class="alert-box alert-watch">🗓️ MARKET HOLIDAY — No trading today. Data shown for monitoring only.</div>', unsafe_allow_html=True)
+    # ── CLOSED SCREEN ──
+    if is_wknd:
+        st.markdown('<div class="al al-warn">🗓️ Weekend — Market closed. No data refresh. Monitoring Iran/crude news only.</div>', unsafe_allow_html=True)
+        if brent := get_brent():
+            card("Brent Crude (Weekend Monitor)", f"${brent['value']}", brent['change'], brent['change_pct'],
+                 "⚡ IRAN WATCH" if brent['value'] < 95 else "", "o")
+        st.markdown(f"""
+        <div class="al al-info" style="margin-top:10px;">
+            <b>Keywords ready for Monday:</b><br>
+            {'  '.join(f'<span class="pill pp">{k}</span>' for k in KEYWORDS)}
+        </div>""", unsafe_allow_html=True)
+        return
 
-    # ── FETCH DATA ──
-    with st.spinner("Fetching live data..."):
-        nifty     = get_nifty()
-        sensex    = get_sensex()
-        banknifty = get_banknifty()
-        vix       = get_vix()
-        crude     = get_crude()
-        rupee     = get_rupee()
-        global_m  = get_global()
+    # ── MORNING INPUT ──
+    with st.expander("☀️ Morning Input — fill once (30 sec)", expanded=(ist_now.hour < 10)):
+        st.session_state.news_ctx = st.text_input(
+            "Today's news in one line",
+            value=st.session_state.news_ctx,
+            placeholder="e.g. Iran strikes overnight, Asia weak, crude up 2%"
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            st.session_state.news_score    = st.slider("Geo calm (10=calm, 0=crisis)", 0, 10, st.session_state.news_score)
+            st.session_state.iran_deal     = st.checkbox("Iran deal news active?", value=st.session_state.iran_deal)
+        with c2:
+            st.session_state.fii_fut_score = st.slider("FII futures (10=heavy long, 0=heavy short)", 0, 10, st.session_state.fii_fut_score)
+            st.session_state.fii_fut_long  = st.checkbox("FII futures net long?", value=st.session_state.fii_fut_long)
+
+    # ── FETCH DATA (only during market/premarket) ──
+    if mkt_open or pre_mkt:
+        with st.spinner("Fetching live data..."):
+            nifty  = get_nifty()
+            sensex = get_sensex()
+            bnf    = get_banknifty()
+            vix    = get_vix()
+            brent  = get_brent()
+            wti    = get_wti()
+            rupee  = get_rupee()
+            fii    = get_fii()
+            oc_n   = get_option_chain("NIFTY")
+            oc_s   = get_option_chain("SENSEX") if day_info["is_expiry"] and day_info["expiry_instrument"] == "Sensex" else None
+    else:
+        nifty=sensex=bnf=vix=brent=wti=rupee=None
+        fii={"fii_cash":"—","dii_cash":"—","date":"—","source":"Closed"}
+        oc_n=oc_s=None
+        st.markdown('<div class="al al-info">⏰ Outside market hours — data paused to save battery. App resumes 7:45 AM IST.</div>', unsafe_allow_html=True)
+
+    # ── COMPUTE ──
+    levels     = compute_levels(nifty)
+    double_pat = detect_double_pattern(nifty, levels, ist_now)
+    mp_results = check_maxpain(day_info, nifty, sensex, oc_n, oc_s, ist_now)
+    score, signal, sig_cls, sig_col, breakdown = weighted_score(
+        vix, brent, rupee, fii, oc_n,
+        st.session_state.news_score,
+        st.session_state.fii_fut_score
+    )
+    alerts, new_tg, st.session_state.sent_alerts = generate_alerts(
+        nifty, vix, brent, levels, double_pat, mp_results,
+        ist_now, st.session_state.sent_alerts
+    )
+
+    # ── SEND TELEGRAM (rate limit: max 1 per 5 min per alert type) ──
+    now_ts = time.time()
+    if new_tg and (now_ts - st.session_state.last_tg_time > 300):
+        for kw, title, details in new_tg:
+            telegram_alert(kw, title, details, action=True)
+        st.session_state.last_tg_time = now_ts
 
     # ── ALERTS ──
-    alerts = check_alerts(nifty, vix, crude, ist_now)
+    st.markdown('<div class="sec">🚨 Live Alerts</div>', unsafe_allow_html=True)
+    for t, msg in alerts:
+        alert_html(t, msg)
 
-    st.markdown('<div class="section-title">🚨 Live Alerts</div>', unsafe_allow_html=True)
-    for a in alerts:
-        cls = {"fire": "alert-fire", "watch": "alert-watch", "good": "alert-good", "info": "alert-info"}.get(a["type"], "alert-info")
-        st.markdown(f'<div class="alert-box {cls}">{a["msg"]}</div>', unsafe_allow_html=True)
-
-    # ── TRADE SCORE ──
-    score, signal, sig_class, score_notes = calculate_score(nifty, vix, crude, rupee)
-    sig_color = "#00ff88" if signal == "FULL POSITION" else "#ffcc00" if signal == "SMALL POSITION" else "#ff4466"
-
-    st.markdown(f"""
-    <div class="signal-banner {sig_class}">
-        <div>
-            <div style="font-size:9px;color:{sig_color};letter-spacing:3px;font-family:'JetBrains Mono',monospace;">TODAY'S SIGNAL</div>
-            <div style="font-size:22px;font-weight:900;color:{sig_color};font-family:'JetBrains Mono',monospace;">{signal}</div>
-            <div style="font-size:10px;color:#666;font-family:'JetBrains Mono',monospace;">{instrument} options • {day_name}</div>
-        </div>
-        <div style="text-align:right;">
-            <div style="font-size:9px;color:#555;font-family:'JetBrains Mono',monospace;">SCORE</div>
-            <div style="font-size:36px;font-weight:900;color:{sig_color};font-family:'JetBrains Mono',monospace;">{score}</div>
-            <div style="font-size:9px;color:#555;font-family:'JetBrains Mono',monospace;">/100</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    # ── SIGNAL BANNER ──
+    if mkt_open or pre_mkt:
+        st.markdown(f"""
+        <div class="sig {sig_cls}">
+            <div>
+                <div style="font-size:9px;color:{sig_col};letter-spacing:3px;font-family:'JetBrains Mono',monospace;">SIGNAL</div>
+                <div style="font-size:19px;font-weight:900;color:{sig_col};font-family:'JetBrains Mono',monospace;">{signal}</div>
+                <div style="font-size:9px;color:#444;font-family:'JetBrains Mono',monospace;">{day_info['trading_instrument']} • {day_info['day']}</div>
+            </div>
+            <div style="text-align:right;">
+                <div style="font-size:9px;color:#444;">SCORE</div>
+                <div style="font-size:30px;font-weight:900;color:{sig_col};font-family:'JetBrains Mono',monospace;">{score}</div>
+                <div style="font-size:9px;color:#333;">/100</div>
+            </div>
+        </div>""", unsafe_allow_html=True)
 
     # ── INDICES ──
-    st.markdown('<div class="section-title">📈 Indices</div>', unsafe_allow_html=True)
-    col1, col2 = st.columns(2)
-
-    with col1:
-        if nifty:
-            color = "green" if nifty['change_pct'] >= 0 else "red"
-            st.markdown(f"""
-            <div class="metric-card {color}">
-                <div class="label">Nifty 50</div>
-                <div class="value {'up' if nifty['change_pct']>=0 else 'dn'}">{nifty['value']:,.2f}</div>
-                <div class="subval">{fmt_change(nifty['change'], nifty['change_pct'])}</div>
-                <div class="subval">H: {nifty['high']:,} | L: {nifty['low']:,}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        if banknifty:
-            color = "green" if banknifty['change_pct'] >= 0 else "red"
-            st.markdown(f"""
-            <div class="metric-card {color}">
-                <div class="label">Bank Nifty</div>
-                <div class="value {'up' if banknifty['change_pct']>=0 else 'dn'}">{banknifty['value']:,.2f}</div>
-                <div class="subval">{fmt_change(banknifty['change'], banknifty['change_pct'])}</div>
-                <div class="subval">H: {banknifty['high']:,} | L: {banknifty['low']:,}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    with col2:
-        if sensex:
-            color = "green" if sensex['change_pct'] >= 0 else "red"
-            st.markdown(f"""
-            <div class="metric-card {color}">
-                <div class="label">BSE Sensex</div>
-                <div class="value {'up' if sensex['change_pct']>=0 else 'dn'}">{sensex['value']:,.2f}</div>
-                <div class="subval">{fmt_change(sensex['change'], sensex['change_pct'])}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        if vix:
-            vix_color = "red" if vix['value'] > 18 else "yellow" if vix['value'] > 14 else "green"
-            vix_signal = "HIGH RISK" if vix['value'] > 18 else "MODERATE" if vix['value'] > 14 else "LOW VOL"
-            st.markdown(f"""
-            <div class="metric-card {vix_color}">
-                <div class="label">India VIX</div>
-                <div class="value {'dn' if vix['value']>18 else 'nt' if vix['value']>14 else 'up'}">{vix['value']}</div>
-                <div class="subval">{fmt_change(vix['change'], vix['change_pct'], invert=True)}</div>
-                <div class="subval">{chip(vix_signal, vix_color)}</div>
-            </div>
-            """, unsafe_allow_html=True)
+    if nifty or sensex:
+        st.markdown('<div class="sec">📈 Indices</div>', unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            if nifty:
+                card("Nifty 50", f"{nifty['value']:,.2f}", nifty['change'], nifty['change_pct'],
+                     f"H:{nifty['high']:,}  L:{nifty['low']:,}", "g" if nifty['change_pct']>=0 else "r")
+            if bnf:
+                card("Bank Nifty", f"{bnf['value']:,.2f}", bnf['change'], bnf['change_pct'],
+                     f"H:{bnf['high']:,}  L:{bnf['low']:,}", "g" if bnf['change_pct']>=0 else "r")
+        with c2:
+            if sensex:
+                card("BSE Sensex", f"{sensex['value']:,.2f}", sensex['change'], sensex['change_pct'],
+                     color="g" if sensex['change_pct']>=0 else "r")
+            if vix:
+                vc = "r" if vix['value']>18 else "y" if vix['value']>14 else "g"
+                sig_v = "HIGH RISK" if vix['value']>18 else "MODERATE" if vix['value']>14 else "LOW VOL"
+                card("India VIX", str(vix['value']), vix['change'], vix['change_pct'], sig_v, vc, invert=True)
 
     # ── CRUDE + RUPEE ──
-    st.markdown('<div class="section-title">🛢️ Crude Oil & Rupee</div>', unsafe_allow_html=True)
-    col3, col4 = st.columns(2)
+    if brent or rupee:
+        st.markdown('<div class="sec">🛢️ Crude & Rupee</div>', unsafe_allow_html=True)
+        c3, c4 = st.columns(2)
+        with c3:
+            if brent:
+                card("Brent Crude", f"${brent['value']}", brent['change'], brent['change_pct'],
+                     "⚡ IRAN WATCH — below $95" if brent['value']<95 else "", "o")
+            if wti:
+                card("WTI Crude", f"${wti['value']}", wti['change'], wti['change_pct'], color="o")
+        with c4:
+            if rupee:
+                card("USD/INR", f"₹{rupee['value']}", rupee['change'], rupee['change_pct'],
+                     "Strengthening ↑" if rupee['change']<0 else "Weakening ↓", "p", invert=True)
 
-    with col3:
-        if crude and 'brent' in crude:
-            b = crude['brent']
-            color = "green" if b['change_pct'] >= 0 else "red"
-            iran_note = " ⚡IRAN WATCH" if b['value'] < 95 else ""
+    # ── MAX PAIN MONITOR ──
+    if day_info["is_expiry"] and mp_results:
+        st.markdown('<div class="sec">🎯 Max Pain Monitor — Expiry Day</div>', unsafe_allow_html=True)
+        for mp in mp_results:
+            cls  = "al-fire" if mp["tradeable"] else "al-warn" if mp["abs_distance"] >= mp["min_distance"]*0.7 else "al-info"
+            d_col= "dn" if mp["distance"]>0 else "up"
             st.markdown(f"""
-            <div class="metric-card orange">
-                <div class="label">Brent Crude{iran_note}</div>
-                <div class="value {'up' if b['change_pct']>=0 else 'dn'}">${b['value']}</div>
-                <div class="subval">{fmt_change(b['change'], b['change_pct'])}</div>
-                <div class="subval">{crude.get('structure','—')}</div>
-            </div>
-            """, unsafe_allow_html=True)
+            <div class="al {cls}">
+                <b>{mp['instrument']} Max Pain — Expiry {mp['expiry']}</b><br>
+                Spot: <b>{mp['spot']:,}</b> &nbsp;|&nbsp; Max Pain: <b>{mp['max_pain']:,}</b><br>
+                Distance: <span class="{d_col}"><b>{mp['abs_distance']:.0f} pts {mp['direction']}</b></span>
+                &nbsp;(min needed: {mp['min_distance']}pts)<br>
+                {'✅ <b>TRADEABLE</b> → ' + mp['trade'] if mp['tradeable'] else
+                 ('⏳ Waiting for noon window' if ist_now.hour < 12 else f"📍 Distance only {mp['abs_distance']:.0f}pts — need {mp['min_distance']}+")}
+            </div>""", unsafe_allow_html=True)
 
-    with col4:
-        if crude and 'wti' in crude:
-            w = crude['wti']
-            st.markdown(f"""
-            <div class="metric-card orange">
-                <div class="label">WTI Crude</div>
-                <div class="value {'up' if w['change_pct']>=0 else 'dn'}">${w['value']}</div>
-                <div class="subval">{fmt_change(w['change'], w['change_pct'])}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-        if rupee:
-            # Rupee: INR strengthening = lower value = good for markets
-            r_good = rupee['change'] <= 0
-            st.markdown(f"""
-            <div class="metric-card purple">
-                <div class="label">USD / INR</div>
-                <div class="value">₹{rupee['value']}</div>
-                <div class="subval">{fmt_change(rupee['change'], rupee['change_pct'], invert=True)}</div>
-                <div class="subval">{'Strengthening ↑' if r_good else 'Weakening ↓'}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    # ── KEY LEVELS ──
-    st.markdown('<div class="section-title">🎯 Key Levels (Nifty)</div>', unsafe_allow_html=True)
-
-    if nifty:
-        current = nifty['value']
-        levels = [
-            ("Strong Support", 23800, "green"),
-            ("Support Zone", 23850, "green"),
-            ("CURRENT", current, "blue"),
-            ("Resistance", 24000, "red"),
-            ("Strong Resistance", 24200, "red"),
+    # ── AUTO LEVELS ──
+    if levels and nifty:
+        st.markdown('<div class="sec">📐 Auto-Computed Pivot Levels</div>', unsafe_allow_html=True)
+        curr = nifty["value"]
+        pv   = levels["pivots"]
+        rows = [
+            (pv["R3"],"R3","resistance","weak"),
+            (pv["R2"],"R2","resistance","moderate"),
+            (pv["R1"],"R1 ← Key","resistance","strong"),
+            (pv["P"], "Pivot","pivot","strong"),
+            (pv["S1"],"S1 ← Key","support","strong"),
+            (pv["S2"],"S2","support","moderate"),
+            (pv["S3"],"S3","support","weak"),
         ]
-        for name, level, color in levels:
-            dist = round(current - level, 1)
-            dist_str = f"+{dist}" if dist > 0 else str(dist)
-            marker = "◀ HERE" if name == "CURRENT" else f"{dist_str} pts"
+        for lvl, name, ltype, strength in sorted(rows, key=lambda x: x[0], reverse=True):
+            near = abs(lvl - curr) < 35
+            col  = "#00ff88" if ltype=="support" else "#ff4466" if ltype=="resistance" else "#ffcc00"
+            bg   = "rgba(255,255,255,0.05)" if near else "rgba(255,255,255,0.02)"
+            dist = curr - lvl
+            dist_str = f"+{abs(dist):.0f}" if dist < 0 else f"-{abs(dist):.0f}"
             st.markdown(f"""
-            <div style="display:flex;justify-content:space-between;align-items:center;
-                        padding:6px 12px;margin-bottom:4px;
-                        background:rgba(255,255,255,0.02);border-radius:6px;
-                        border-left:3px solid {'#00ff88' if color=='green' else '#ff4466' if color=='red' else '#00ccff'};">
-                <span style="font-size:11px;color:#888;font-family:'JetBrains Mono',monospace;">{name}</span>
-                <span style="font-size:13px;font-weight:700;color:{'#00ff88' if color=='green' else '#ff4466' if color=='red' else '#fff'};
-                             font-family:'JetBrains Mono',monospace;">{level:,}</span>
-                <span style="font-size:10px;color:#555;font-family:'JetBrains Mono',monospace;">{marker}</span>
-            </div>
+            <div class="lvl" style="background:{bg};border-left:2px solid {col}20;">
+                <span style="font-size:10px;color:#777;">{name}</span>
+                <span style="font-size:13px;font-weight:700;color:{col};">{lvl:,}</span>
+                <span style="font-size:10px;color:#444;">{"◀ NEAR" if near else dist_str+" pts"}</span>
+            </div>""", unsafe_allow_html=True)
+
+        if levels["dip_zone_low"]:
+            in_dip = levels["dip_zone_low"] <= curr <= levels["dip_zone_high"]
+            in_win = 9 <= ist_now.hour <= 11
+            dip_cls = "al-fire" if (in_dip and in_win) else "al-warn" if in_dip or in_win else "al-info"
+            st.markdown(f"""
+            <div class="al {dip_cls}" style="margin-top:6px;">
+                ⚡ <b>Double Top/Bot Zone: {levels['dip_zone_low']:,}–{levels['dip_zone_high']:,}</b>
+                &nbsp;|&nbsp; Window: 9:30–11:30 AM &nbsp;|&nbsp; Range today: {levels['day_range']} pts<br>
+                {'🔴 <b>ZONE HIT + WINDOW ACTIVE</b> — Watch for confirmation candle!' if (in_dip and in_win) else
+                 '📍 In zone — window not open yet' if in_dip else
+                 '⏰ Window open — watch for price to enter zone' if in_win else
+                 'Monitoring...'}
+            </div>""", unsafe_allow_html=True)
+
+    # ── OPTIONS DATA ──
+    if oc_n:
+        st.markdown('<div class="sec">📊 Options Data</div>', unsafe_allow_html=True)
+        c5, c6 = st.columns(2)
+        with c5:
+            pcr = oc_n.get("pcr")
+            pc  = "g" if pcr and 0.9<=pcr<=1.3 else "r" if pcr and pcr<0.8 else "y"
+            ps  = "BULLISH" if pcr and pcr>1.3 else "BEARISH" if pcr and pcr<0.8 else "NEUTRAL"
+            st.markdown(f"""
+            <div class="card card-{pc}">
+                <div class="lbl">PCR — {oc_n.get('expiry','')}</div>
+                <div class="val {'up' if pcr and pcr>=1 else 'dn' if pcr and pcr<0.8 else 'nt'}">{pcr or '—'}</div>
+                <div class="sub"><span class="pill p{pc}">{ps}</span></div>
+            </div>""", unsafe_allow_html=True)
+            mp = oc_n.get("max_pain")
+            mp_dist = round(nifty["value"] - mp, 0) if mp and nifty else None
+            st.markdown(f"""
+            <div class="card card-y">
+                <div class="lbl">Max Pain (Nifty)</div>
+                <div class="val nt">{f'{mp:,}' if mp else '—'}</div>
+                <div class="sub">{f'Spot is {abs(mp_dist):.0f}pts {"above" if mp_dist>0 else "below"}' if mp_dist is not None else ''}</div>
+            </div>""", unsafe_allow_html=True)
+        with c6:
+            cw = oc_n.get("call_wall")
+            pw = oc_n.get("put_wall")
+            st.markdown(f"""
+            <div class="card card-r"><div class="lbl">Call Wall (Resistance)</div>
+            <div class="val dn">{f'{cw:,}' if cw else '—'}</div></div>
+            <div class="card card-g"><div class="lbl">Put Wall (Support)</div>
+            <div class="val up">{f'{pw:,}' if pw else '—'}</div></div>
             """, unsafe_allow_html=True)
 
-    # ── DOUBLE DIP WATCH ──
-    st.markdown('<div class="section-title">⚡ Double Dip Watch</div>', unsafe_allow_html=True)
-    ist_hour = ist_now.hour
-    ist_min = ist_now.minute
-    in_window = ist_hour == 10 and 15 <= ist_min <= 45
-    in_zone = nifty and ALERTS['double_dip_low'] <= nifty['value'] <= ALERTS['double_dip_high'] if nifty else False
+    # ── FII ──
+    st.markdown('<div class="sec">🏦 FII / DII</div>', unsafe_allow_html=True)
+    c7, c8 = st.columns(2)
+    fv = str(fii.get("fii_cash","—"))
+    with c7:
+        st.markdown(f"""
+        <div class="card card-{'g' if '+' in fv else 'r'}">
+            <div class="lbl">FII Cash ({fii.get('source','')})</div>
+            <div class="val {'up' if '+' in fv else 'dn'}">{fv}</div>
+            <div class="sub">{fii.get('date','')}</div>
+        </div>""", unsafe_allow_html=True)
+    with c8:
+        st.markdown(f"""
+        <div class="card card-b">
+            <div class="lbl">DII Cash</div>
+            <div class="val wt">{fii.get('dii_cash','—')}</div>
+        </div>""", unsafe_allow_html=True)
 
-    dip_status = "🔴 ZONE HIT + WINDOW ACTIVE — WATCH FOR REVERSAL CANDLE!" if (in_zone and in_window) else \
-                 "🟡 IN ZONE — Wait for 10:15-10:45 window" if in_zone else \
-                 "🟡 IN WINDOW — Wait for dip to 23800-23860" if in_window else \
-                 "⚪ Monitoring — Zone: 23800-23860 | Window: 10:15-10:45 AM"
-
-    cls = "alert-fire" if (in_zone and in_window) else "alert-watch" if (in_zone or in_window) else "alert-info"
+    # ── IRAN TRIGGER ──
+    st.markdown('<div class="sec">🌍 Iran / Crude Trigger</div>', unsafe_allow_html=True)
+    c1_iran = (brent["value"] < 95) if brent else False
+    c2_iran = st.session_state.iran_deal
+    c3_iran = st.session_state.fii_fut_long
+    iran_met = sum([c1_iran, c2_iran, c3_iran])
+    iran_cls = "al-iran" if iran_met >= 2 else "al-warn" if iran_met == 1 else "al-info"
     st.markdown(f"""
-    <div class="alert-box {cls}">
-        <strong>Double Dip Pattern</strong><br>
-        {dip_status}<br>
-        <span style="font-size:10px;color:#666;">Rule: Don't enter on 1st dip. Wait for 2nd dip + reversal candle → CE long</span>
-    </div>
-    """, unsafe_allow_html=True)
+    <div class="al {iran_cls}">
+        <b>{'⚡ IRANFIRE — TRIGGER ACTIVE' if iran_met>=2 else f'Monitoring — {iran_met}/3 conditions'}</b><br>
+        {'✅' if c1_iran else '❌'} Brent below $95 — Current: <b>${brent['value'] if brent else '—'}</b><br>
+        {'✅' if c2_iran else '⏳'} Iran deal final stage (set above)<br>
+        {'✅' if c3_iran else '⏳'} FII futures net long (set above)<br>
+        <span style="font-size:9px;color:#666;">All 3 → Bank Nifty monthly straddle | Keyword: <b>IRANFIRE</b></span>
+    </div>""", unsafe_allow_html=True)
 
-    # ── IRAN CRUDE TRIGGER ──
-    st.markdown('<div class="section-title">🌍 Iran/Crude Squeeze Monitor</div>', unsafe_allow_html=True)
-    brent_val = crude['brent']['value'] if crude and 'brent' in crude else 999
-    cond1 = brent_val < 95
-    cond2 = False  # Iran deal — can't auto-detect, manual
-    cond3 = False  # FII futures net long — needs manual input
-    conditions_met = sum([cond1, cond2, cond3])
+    # ── KEYWORDS REFERENCE ──
+    st.markdown('<div class="sec">⌨️ Alert Keywords</div>', unsafe_allow_html=True)
+    kw_html = " &nbsp; ".join(f'<span class="pill pp">{k}</span> <span style="font-size:9px;color:#555;">{v}</span>' for k,v in KEYWORDS.items())
+    st.markdown(f'<div style="line-height:2.2;">{kw_html}</div>', unsafe_allow_html=True)
 
-    iran_cls = "alert-fire" if conditions_met >= 2 else "alert-watch" if conditions_met == 1 else "alert-info"
-    st.markdown(f"""
-    <div class="alert-box {iran_cls}">
-        <strong>Iran Deal / Crude Crash Setup</strong> — {conditions_met}/3 conditions met<br>
-        {'✅' if cond1 else '❌'} Brent below $95 (Current: ${brent_val})<br>
-        {'✅' if cond2 else '⏳'} Iran deal reaching final stage (Manual monitor)<br>
-        {'✅' if cond3 else '⏳'} FII futures turning net long (Check morning data)<br>
-        <span style="font-size:10px;color:#666;">When all 3 met → Bank Nifty monthly straddle. Advance notice needed.</span>
-    </div>
-    """, unsafe_allow_html=True)
+    # ── SCORE BREAKDOWN ──
+    with st.expander("📐 Score Breakdown", expanded=False):
+        for b in breakdown:
+            st.markdown(f'<div style="font-size:10px;color:#555;font-family:\'JetBrains Mono\',monospace;padding:2px 0;">• {b}</div>', unsafe_allow_html=True)
 
-    # ── GLOBAL MARKETS ──
-    if global_m:
-        st.markdown('<div class="section-title">🌐 Global Markets</div>', unsafe_allow_html=True)
-        gcol1, gcol2 = st.columns(2)
-        items = list(global_m.items())
-        names = {"dow": "Dow Futures", "nasdaq": "Nasdaq Futures", "sgx": "SGX/STI"}
-        for i, (k, v) in enumerate(items):
-            col = gcol1 if i % 2 == 0 else gcol2
-            with col:
-                color = "green" if v['change_pct'] >= 0 else "red"
-                st.markdown(f"""
-                <div class="metric-card {color}">
-                    <div class="label">{names.get(k, k)}</div>
-                    <div class="value {'up' if v['change_pct']>=0 else 'dn'}">{v['value']:,.0f}</div>
-                    <div class="subval">{'▲' if v['change_pct']>=0 else '▼'} {abs(v['change_pct']):.2f}%</div>
-                </div>
-                """, unsafe_allow_html=True)
-
-    # ── CLAUDE BRIEF BUTTON ──
-    st.markdown('<div class="section-title">🤖 Ask Claude</div>', unsafe_allow_html=True)
-    prompt = build_claude_prompt(nifty, sensex, banknifty, vix, crude, rupee, alerts, ist_now)
-
-    st.markdown("""
-    <div style="background:rgba(0,255,136,0.05);border:1px solid rgba(0,255,136,0.2);
-                border-radius:8px;padding:12px;margin-bottom:10px;
-                font-size:10px;color:#555;font-family:'JetBrains Mono',monospace;line-height:1.8;">
-    👆 Copy the prompt below → Paste into Claude chat → Get full briefing with scenarios
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.text_area(
-        "Pre-loaded Claude Prompt (copy & paste)",
-        value=prompt,
-        height=200,
-        key="claude_prompt"
-    )
+    # ── CLAUDE PROMPT ──
+    st.markdown('<div class="sec">🤖 Morning Brief Prompt — Copy & Paste to Claude</div>', unsafe_allow_html=True)
+    prompt = build_prompt(nifty, sensex, bnf, vix, brent, wti, rupee, fii, oc_n, oc_s,
+                          levels, alerts, mp_results, score, signal, day_info, ist_now,
+                          st.session_state.news_ctx)
+    st.text_area("All live data pre-loaded — copy and paste into Claude chat", value=prompt, height=220)
 
     # ── FOOTER ──
     st.markdown(f"""
-    <div style="text-align:center;padding:16px 0 8px;font-size:9px;color:#333;
+    <div style="text-align:center;padding:12px 0 4px;font-size:9px;color:#1e1e1e;
                 font-family:'JetBrains Mono',monospace;letter-spacing:2px;">
-        VERITY TRADING SYSTEMS • AUTO-REFRESH: 5 MIN • LAST UPDATE: {ist_now.strftime('%H:%M:%S IST')}
-    </div>
-    """, unsafe_allow_html=True)
+        VERITY v2 • AUTO-LEVELS • TELEGRAM ALERTS • 15MIN REFRESH • {ist_now.strftime('%H:%M IST')}
+    </div>""", unsafe_allow_html=True)
 
 if __name__ == "__main__":
     main()
